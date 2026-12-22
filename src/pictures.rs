@@ -12,10 +12,18 @@ use std::{
 
 pub type Which = (i64, Kind);
 
+/// A picture that should be there.
+#[derive(Clone, Copy)]
+pub struct Want {
+    which: Which,
+    is_video: bool,
+    shape: (f32, f32),
+}
+
 #[derive(Default)]
 struct Queue {
     /// The most wanted last.
-    wanted: Vec<(Which, bool)>,
+    wanted: Vec<Want>,
     /// Being opened now.
     busy: HashSet<Which>,
 }
@@ -88,12 +96,12 @@ impl Pictures {
 
     /// Ends a frame: these are wanted, the most important first, and no others. Lets go of what
     /// wasn't used for the longest time.
-    pub fn end(&mut self, wanted: Vec<(Which, bool)>, window: &mut Window, cx: &mut App) {
+    pub fn end(&mut self, wanted: Vec<Want>, window: &mut Window, cx: &mut App) {
         let (queue, woken) = &*self.queue;
         let mut queue = queue.lock().unwrap();
         let has = |which: &Which| self.shown.contains_key(which) || self.ready.iter().any(|(ready, _)| ready == which);
         let busy = &queue.busy;
-        let missing: Vec<_> = wanted.into_iter().filter(|(which, _)| !has(which) && !busy.contains(which)).rev().collect();
+        let missing: Vec<_> = wanted.into_iter().filter(|want| !has(&want.which) && !busy.contains(&want.which)).rev().collect();
         let is_any = !missing.is_empty();
         queue.wanted = missing;
         drop(queue);
@@ -112,24 +120,24 @@ impl Pictures {
         }
     }
 
-    pub fn want(item: &Item, kind: Kind) -> (Which, bool) {
-        ((item.id, kind), item.plays.is_some())
+    pub fn want(item: &Item, kind: Kind) -> Want {
+        Want { which: (item.id, kind), is_video: item.plays.is_some(), shape: (item.width, item.height) }
     }
 }
 
 fn open_all(phone: &Phone, (queue, woken): &(Mutex<Queue>, Condvar), gives: &UnboundedSender<(Which, Option<Pixels>)>) {
     loop {
-        let (which, is_video) = {
+        let Want { which, is_video, shape } = {
             let mut queue = queue.lock().unwrap();
             loop {
                 if let Some(next) = queue.wanted.pop() {
-                    queue.busy.insert(next.0);
+                    queue.busy.insert(next.which);
                     break next;
                 }
                 queue = woken.wait(queue).unwrap();
             }
         };
-        let pixels = phone.picture(which.0, is_video, which.1);
+        let pixels = phone.picture(which.0, is_video, shape, which.1);
         if gives.unbounded_send((which, pixels)).is_err() {
             return;
         }

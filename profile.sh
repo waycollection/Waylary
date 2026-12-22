@@ -8,5 +8,5 @@ adb shell rm -f /data/local/tmp/perf.data; adb shell "cd /data/local/tmp && ./si
 rm -f target/perf.data; adb pull /data/local/tmp/perf.data target/perf.data >/dev/null 2>&1; adb shell rm -f /data/local/tmp/perf.data
 sed "s#^so=.*#so='target/aarch64-linux-android/release/libwaylary.so'#; s#libwaykit_phone#libwaylary#g; s#'waykit_phone'#'libwaylary'#" ../waykit-phone/names.py > target/names.py
 $R report -i target/perf.data --sort comm 2>/dev/null | grep -E "^[0-9]" | head -6
-echo "== the drawing thread's own"; $R report -i target/perf.data --comms android_main --sort symbol 2>/dev/null | grep -E "^[0-9]" | python3 target/names.py self 12
-echo "== with what they call"; $R report -i target/perf.data --comms android_main --children --sort symbol 2>/dev/null | grep -E "^[0-9]" | python3 target/names.py all 90 | grep -vE "core::|std::|__pthread|start_thread|android_main|rust_|jni::|<gpui::element" | head -30
+echo "== the drawing thread's own"; $R report -i target/perf.data --comms gpui-render --sort symbol 2>/dev/null | grep -E "^[0-9]" | python3 target/names.py self 12
+echo "== with what they call"; $R report -i target/perf.data --comms gpui-render --children --sort symbol 2>/dev/null | grep -E "^[0-9]" | python3 target/names.py all 90 | grep -vE "core::|std::|__pthread|start_thread|rust_|^ *100" | head -30

@@ -13,7 +13,6 @@ import android.graphics.Canvas;
 import android.graphics.ColorSpace;
 import android.graphics.ImageDecoder;
 import android.graphics.Paint;
-import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -245,9 +244,9 @@ public final class Main extends WaykitActivity {
     }
 
     /** A picture as its width, its height, and its pixels (red, green, blue, alpha), in memory Rust
-     *  can read. Cut to a square of `most`, or whole and no larger than `most` by `high`. Null if it
-     *  can't be opened. Called from several threads. */
-    ByteBuffer picture(long id, boolean isVideo, boolean isSquare, int most, int high) {
+     *  can read. No larger than `most` by `high`; small ones come from Android's own small copies,
+     *  which is far quicker. Null if it can't be opened. Called from several threads. */
+    ByteBuffer picture(long id, boolean isVideo, boolean isSmall, int most, int high) {
         // Only with what drawing leaves over.
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
         try {
@@ -257,8 +256,8 @@ public final class Main extends WaykitActivity {
             if (DRAWN) {
                 boolean isTall = (id - 1) % 3 == 0;
                 float fit = Math.min(most / (isTall ? 3f : 4f), high / (isTall ? 4f : 3f));
-                picture = drawn(id, isSquare ? most : Math.round(fit * (isTall ? 3 : 4)), isSquare ? most : Math.round(fit * (isTall ? 4 : 3)));
-            } else if (isSquare || isVideo) picture = files.loadThumbnail(uri, new Size(most, isSquare ? most : high), null);
+                picture = drawn(id, Math.round(fit * (isTall ? 3 : 4)), Math.round(fit * (isTall ? 4 : 3)));
+            } else if (isSmall || isVideo) picture = files.loadThumbnail(uri, new Size(most, high), null);
             else picture = ImageDecoder.decodeBitmap(ImageDecoder.createSource(files, uri), (decoder, info, source) -> {
                 Size size = info.getSize();
                 float fit = Math.min(1f, Math.min(most / (float) size.getWidth(), high / (float) size.getHeight()));
@@ -267,17 +266,7 @@ public final class Main extends WaykitActivity {
                 decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
             });
             int width = picture.getWidth(), height = picture.getHeight();
-            if (isSquare || picture.getConfig() != Bitmap.Config.ARGB_8888) {
-                int side = Math.min(width, height), left = isSquare ? (width - side) / 2 : 0, top = isSquare ? (height - side) / 2 : 0;
-                Rect from = isSquare ? new Rect(left, top, left + side, top + side) : new Rect(0, 0, width, height);
-                int across = isSquare ? Math.min(side, most) : width, down = isSquare ? across : height;
-                Bitmap plain = Bitmap.createBitmap(across, down, Bitmap.Config.ARGB_8888);
-                Bitmap soft = picture.getConfig() == Bitmap.Config.HARDWARE ? picture.copy(Bitmap.Config.ARGB_8888, false) : picture;
-                new Canvas(plain).drawBitmap(soft, from, new Rect(0, 0, across, down), new Paint(Paint.FILTER_BITMAP_FLAG));
-                picture = plain;
-                width = across;
-                height = down;
-            }
+            if (picture.getConfig() != Bitmap.Config.ARGB_8888) picture = picture.copy(Bitmap.Config.ARGB_8888, false);
             ByteBuffer out = ByteBuffer.allocateDirect(8 + picture.getByteCount()).order(ByteOrder.nativeOrder());
             out.putInt(width).putInt(height);
             picture.copyPixelsToBuffer(out);

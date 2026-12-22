@@ -74,7 +74,7 @@ fn numbers(env: &mut JNIEnv, from: &JIntArray) -> Result<Vec<jint>> {
 }
 
 #[unsafe(no_mangle)]
-#[expect(clippy::too_many_arguments, reason = "as Java gives them")]
+
 extern "system" fn Java_io_github_waycollection_waylary_Main_library(mut env: JNIEnv, _: JClass, ids: JLongArray, about: JIntArray, day: JIntArray, album: JIntArray, times: JObjectArray, days: JObjectArray, albums: JObjectArray) {
     let mut read = || -> Result<Library> {
         let mut all = vec![0; env.get_array_length(&ids)? as usize];
@@ -111,8 +111,8 @@ extern "system" fn Java_io_github_waycollection_waylary_Main_back(_: JNIEnv, _: 
 /// Which picture of something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
-    /// Cut to a square of so many pixels, for the library.
-    Square(u16),
+    /// All of it, small, for the library: its shorter side has so many pixels.
+    Small(u16),
     /// All of it, no larger than this.
     Whole(u16, u16),
 }
@@ -154,13 +154,18 @@ impl Phone {
     }
 
     /// Opens a picture. That takes a while.
-    pub fn picture(&self, id: i64, is_video: bool, kind: Kind) -> Option<Pixels> {
-        let (is_square, most, high) = match kind {
-            Kind::Square(side) => (true, side, side),
+    pub fn picture(&self, id: i64, is_video: bool, shape: (f32, f32), kind: Kind) -> Option<Pixels> {
+        let (is_small, most, high) = match kind {
+            Kind::Small(side) => {
+                // Panoramas aren't kept any longer than that: they'd take the room of many.
+                let scale = f32::from(side) / shape.0.min(shape.1).max(1.);
+                let longest = f32::from(side) * 2.2;
+                (true, (shape.0 * scale).min(longest).ceil() as u16, (shape.1 * scale).min(longest).ceil() as u16)
+            }
             Kind::Whole(width, height) => (false, width, height),
         };
         java::call(&self.0, "picture", |env, activity| {
-            let arguments = [JValue::Long(id as jlong), JValue::Bool(is_video.into()), JValue::Bool(is_square.into()), JValue::Int(most.into()), JValue::Int(high.into())];
+            let arguments = [JValue::Long(id as jlong), JValue::Bool(is_video.into()), JValue::Bool(is_small.into()), JValue::Int(most.into()), JValue::Int(high.into())];
             let buffer = env.call_method(activity, "picture", "(JZZII)Ljava/nio/ByteBuffer;", &arguments)?.l()?;
             if buffer.is_null() {
                 return Ok(None);

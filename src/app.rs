@@ -5,7 +5,7 @@ use crate::{
     icons,
     layout::Layout,
     motion::{GAP, Rect, Spring, Viewer},
-    pictures::Pictures,
+    pictures::{Pictures, Want},
 };
 use futures::StreamExt;
 use gpui::{Bounds, Glass, GlassShape, PinchEvent, RenderImage, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString, TouchEvent, TouchPhase, canvas, point, size, svg};
@@ -23,10 +23,53 @@ const TAB: f32 = 104.;
 const BAR: f32 = 60.;
 const UP: f32 = 30.;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Tab {
+/// Where the person is, from left to right as pages lie beside each other.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Place {
     Library,
     Albums,
+    /// In one of them.
+    Album,
+}
+
+/// A grid of photos: the library, or an album.
+#[derive(Default)]
+struct Grid {
+    album: Option<usize>,
+    /// Which of the library's.
+    photos: Vec<usize>,
+    layout: Layout,
+    laid_out: Option<f32>,
+    scroll: ScrollHandle,
+}
+
+impl Grid {
+    fn new(album: Option<usize>, library: &Library) -> Self {
+        let mut grid = Self { album, ..Self::default() };
+        grid.fill(library);
+        grid
+    }
+
+    fn fill(&mut self, library: &Library) {
+        self.photos = (0..library.items.len()).filter(|at| self.album.is_none_or(|album| library.items[*at].album == album)).collect();
+        self.laid_out = None;
+    }
+
+    fn lay_out(&mut self, library: &Library, width: f32) {
+        if self.laid_out.replace(width) != Some(width) {
+            let days: Vec<_> = self.photos.iter().map(|at| library.items[*at].day).collect();
+            self.layout = Layout::new(&days, width);
+        }
+    }
+
+    fn scrolled(&self) -> f32 {
+        -f32::from(self.scroll.offset().y)
+    }
+
+    /// Where a photo is on the screen.
+    fn cell(&self, at: usize) -> Rect {
+        self.layout.places.get(at).map_or(Rect::default(), |place| place.moved(0., -self.scrolled()))
+    }
 }
 
 /// A finger on glass: which piece swells, and where it glows.
@@ -42,14 +85,13 @@ struct Waylary {
     /// None as long as Android hasn't said.
     allowed: Option<bool>,
     is_loaded: bool,
-    tab: Tab,
-    /// Only one album's.
-    album: Option<usize>,
-    /// Which of the library's are in the grid.
-    grid: Vec<usize>,
-    layout: Layout,
-    laid_out: (f32, bool),
-    scroll: ScrollHandle,
+    place: Place,
+    /// The page that's leaving, and how far the new one has come: from 0 to 1.
+    turn: Option<(Place, Spring)>,
+    home: Grid,
+    /// The album that's open, or was until its page is gone.
+    album: Option<Grid>,
+    albums_scroll: ScrollHandle,
     pictures: Pictures,
     viewer: Option<Viewer>,
     /// The finger's latest ways, to know how fast it lets go.
@@ -90,12 +132,11 @@ impl Waylary {
             library: Library::default(),
             allowed: None,
             is_loaded: false,
-            tab: Tab::Library,
+            place: Place::Library,
+            turn: None,
+            home: Grid::default(),
             album: None,
-            grid: Vec::new(),
-            layout: Layout::default(),
-            laid_out: (0., false),
-            scroll: ScrollHandle::new(),
+            albums_scroll: ScrollHandle::new(),
             pictures,
             viewer: None,
             dragged: false,
@@ -111,74 +152,84 @@ impl Waylary {
             Given::Library(library) => {
                 // The open photo stays open, wherever it is now.
                 let open = self.viewer.as_ref().and_then(|viewer| Some(self.item(viewer.index)?.id));
+                let album = self.album.as_ref().and_then(|grid| self.library.albums.get(grid.album?).cloned());
                 self.library = library;
                 self.is_loaded = true;
-                self.fill_grid();
-                if let Some(viewer) = &mut self.viewer {
-                    match self.grid.iter().position(|at| Some(self.library.items[*at].id) == open) {
-                        Some(at) => viewer.index = at,
-                        None => self.viewer = None,
+                self.home.fill(&self.library);
+                // Albums can have gone, and others have come before it.
+                match (&mut self.album, album.and_then(|name| self.library.albums.iter().position(|other| *other == name))) {
+                    (Some(grid), Some(at)) => {
+                        grid.album = Some(at);
+                        grid.fill(&self.library);
                     }
+                    (Some(_), None) => {
+                        (self.album, self.turn, self.viewer) = (None, None, None);
+                        self.place = Place::Albums;
+                    }
+                    _ => {}
                 }
+                let now = open.and_then(|open| self.grid().photos.iter().position(|at| self.library.items[*at].id == open));
+                let count = self.grid().photos.len();
+                self.viewer = self.viewer.take().zip(now).map(|(mut viewer, now)| {
+                    viewer.is_at(now, count);
+                    viewer
+                });
             }
             Given::Back => self.back(),
         }
         cx.notify();
     }
 
-    fn fill_grid(&mut self) {
-        self.grid = (0..self.library.items.len()).filter(|at| self.album.is_none_or(|album| self.library.items[*at].album == album)).collect();
-        self.laid_out.1 = false;
+    /// The photos that are on this page, or were on the one before.
+    fn grid(&self) -> &Grid {
+        self.album.as_ref().filter(|_| self.place == Place::Album).unwrap_or(&self.home)
     }
 
     fn item(&self, at: usize) -> Option<&Item> {
-        self.library.items.get(*self.grid.get(at)?)
+        self.library.items.get(*self.grid().photos.get(at)?)
     }
 
     fn back(&mut self) {
         if self.viewer.as_ref().is_some_and(|viewer| !viewer.is_closing) {
             self.close();
-        } else if self.album.is_some() {
-            self.show(Tab::Albums, None);
-        } else if self.tab == Tab::Albums {
-            self.show(Tab::Library, None);
         } else {
-            self.phone.leave();
+            match self.place {
+                Place::Album => self.go(Place::Albums),
+                Place::Albums => self.go(Place::Library),
+                Place::Library => self.phone.leave(),
+            }
         }
     }
 
-    fn show(&mut self, tab: Tab, album: Option<usize>) {
-        if (tab, album) == (self.tab, self.album) {
+    fn go(&mut self, to: Place) {
+        if to == self.place {
             // Pressed again, it goes to the top.
-            self.scroll.set_offset(point(px(0.), px(0.)));
+            let scroll = if to == Place::Albums { &self.albums_scroll } else { &self.grid().scroll };
+            scroll.set_offset(point(px(0.), px(0.)));
             return;
         }
-        (self.tab, self.album) = (tab, album);
-        self.drop.to = if tab == Tab::Library { 0. } else { 1. };
-        self.scroll.set_offset(point(px(0.), px(0.)));
-        self.fill_grid();
-    }
-
-    fn scrolled(&self) -> f32 {
-        -f32::from(self.scroll.offset().y)
-    }
-
-    /// Where a photo of the grid is on the screen.
-    fn cell(&self, at: usize) -> Rect {
-        self.layout.places.get(at).map_or(Rect::default(), |place| place.moved(0., -self.scrolled()))
+        let from = std::mem::replace(&mut self.place, to);
+        self.drop.to = if to == Place::Library { 0. } else { 1. };
+        // Turned around halfway, it goes back from where it is.
+        let come = match self.turn.take() {
+            Some((leaving, come)) if leaving == to => Spring { at: 1. - come.at, speed: -come.speed, ..come },
+            _ => Spring::new(0., 14., 1.),
+        };
+        self.turn = Some((from, Spring { to: 1., ..come }));
     }
 
     fn close(&mut self) {
         let Some(index) = self.viewer.as_ref().map(|viewer| viewer.index) else { return };
-        let height = f32::from(self.scroll.bounds().size.height);
+        let grid = self.grid();
+        let height = f32::from(grid.scroll.bounds().size.height);
         // It goes back to where it's from, so that has to be on the screen.
-        let cell = self.cell(index);
+        let cell = grid.cell(index);
         if cell.y < 100. || cell.y + cell.h > height - 100. {
-            let most = (self.layout.height - height).max(0.);
-            let to = (self.scrolled() + cell.y - (height - cell.h) / 2.).clamp(0., most);
-            self.scroll.set_offset(point(px(0.), px(-to)));
+            let most = (grid.layout.height - height).max(0.);
+            let to = (grid.scrolled() + cell.y - (height - cell.h) / 2.).clamp(0., most);
+            grid.scroll.set_offset(point(px(0.), px(-to)));
         }
-        let cell = self.cell(index);
+        let cell = grid.cell(index);
         if let Some(viewer) = &mut self.viewer {
             viewer.close(cell);
         }
@@ -192,6 +243,16 @@ impl Waylary {
         self.drop.step(seconds);
         self.press.strength.step(seconds);
         let mut moves = !self.drop.settle(0.002);
+        if let Some((_, come)) = &mut self.turn {
+            come.step(seconds);
+            if come.settle(0.0004) {
+                self.turn = None;
+                if self.place != Place::Album {
+                    self.album = None;
+                }
+            }
+            moves = true;
+        }
         moves |= !self.press.strength.settle(0.004);
         if let Some(mut viewer) = self.viewer.take() {
             moves |= viewer.step(seconds, |at| self.item(at).map_or((1., 1.), |item| (item.width, item.height)));
@@ -260,34 +321,32 @@ fn length(milliseconds: u32) -> String {
 }
 
 /// A picture somewhere, cut to it. How it's cut goes over smoothly from a square to all of it.
-fn paint(window: &mut Window, image: &Arc<RenderImage>, at: Rect, corner: f32) {
+fn paint(window: &mut Window, image: &Arc<RenderImage>, at: Rect, corner: f32, opacity: f32) {
     let drawn = image.size(0);
     let all = at.cover((drawn.width.0 as f32, drawn.height.0 as f32));
-    window.paint_image(bounds(at), bounds(all), gpui::Corners::all(px(corner)), 0., image.clone(), 0, false).ok();
+    window.paint_see_through_image(bounds(at), bounds(all), gpui::Corners::all(px(corner)), 0., image.clone(), 0, false, opacity).ok();
 }
 
 impl Waylary {
     /// How sharp the grid's pictures are, in the display's own pixels.
-    fn square(side: f32, scale: f32) -> Kind {
-        Kind::Square(if side * scale > 400. { 640 } else { 320 })
+    fn small(side: f32, scale: f32) -> Kind {
+        Kind::Small(if side * scale > 400. { 640 } else { 320 })
     }
 
-    fn library_page(&mut self, window: &mut Window, wanted: &mut Vec<(crate::pictures::Which, bool)>, cx: &mut Context<Self>) -> (Stateful<Div>, bool) {
+    fn grid_page(&mut self, grid: &mut Grid, window: &mut Window, wanted: &mut Vec<Want>, cx: &mut Context<Self>) -> (Stateful<Div>, bool) {
         let (room, scale) = (window.viewport_size(), window.scale_factor());
         let (width, height) = (f32::from(room.width), f32::from(room.height));
-        if self.laid_out != (width, true) {
-            let days: Vec<_> = self.grid.iter().map(|at| self.library.items[*at].day).collect();
-            self.layout = Layout::new(&days, width);
-            self.laid_out = (width, true);
-        }
-        let top = self.scrolled();
+        grid.lay_out(&self.library, width);
+        let top = grid.scrolled();
         let (mut cells, mut appearing) = (Vec::new(), false);
-        let (seen, sections) = self.layout.between(top - 60., top + height + 60.);
+        let (seen, sections) = grid.layout.between(top - 60., top + height + 60.);
         let headings: Vec<_> = sections.iter().enumerate().filter(|(_, section)| section.places.start > 0).map(|(_, section)| (section.top, self.library.days[section.day].clone())).collect();
-        let open = self.viewer.as_ref().map(|viewer| viewer.index);
+        // Only in its own grid: the other's photos are others.
+        let is_here = grid.album.is_some() == (self.place == Place::Album);
+        let open = self.viewer.as_ref().filter(|_| is_here).map(|viewer| viewer.index);
         for at in seen {
-            let (place, item) = (self.layout.places[at], self.library.items[self.grid[at]].clone());
-            let kind = Self::square(place.w, scale);
+            let (place, item) = (grid.layout.places[at], self.library.items[grid.photos[at]].clone());
+            let kind = Self::small(place.w, scale);
             wanted.push(Pictures::want(&item, kind));
             let picture = self.pictures.get((item.id, kind));
             let there = picture.as_ref().map_or(0., |(_, since)| (since.elapsed().as_secs_f32() / APPEARS).min(1.));
@@ -305,7 +364,7 @@ impl Waylary {
                     .children(picture.map(|(image, _)| {
                         canvas(|_, _, _| {}, move |place, _, window, _| {
                             let place = Rect::new(place.origin.x.into(), place.origin.y.into(), place.size.width.into(), place.size.height.into());
-                            paint(window, &image, place, 0.);
+                            paint(window, &image, place, 0., 1.);
                         })
                         .size_full()
                     }))
@@ -317,22 +376,23 @@ impl Waylary {
                         let room = window.viewport_size();
                         let room = Rect::new(0., 0., room.width.into(), room.height.into());
                         if this.viewer.as_ref().is_none_or(|viewer| viewer.is_closing) {
-                            this.viewer = Some(Viewer::open(at, this.grid.len(), this.cell(at), room, (item.width, item.height)));
+                            let grid = this.grid();
+                            this.viewer = Some(Viewer::open(at, grid.photos.len(), grid.cell(at), room, (item.width, item.height)));
                         }
                         cx.notify();
                     })),
             );
         }
         let page = div()
-            .id("library")
+            .id(if grid.album.is_some() { "album" } else { "library" })
             .size_full()
             .overflow_y_scroll()
-            .track_scroll(&self.scroll)
+            .track_scroll(&grid.scroll)
             .child(
                 div()
                     .relative()
                     .w_full()
-                    .h(px(self.layout.height))
+                    .h(px(grid.layout.height))
                     .children(cells)
                     .children(headings.into_iter().map(|(top, day)| div().absolute().left(px(16.)).top(px(top + 20.)).text_size(px(18.)).line_height(px(22.)).font_weight(FontWeight::SEMIBOLD).child(day))),
             )
@@ -340,42 +400,43 @@ impl Waylary {
         (page, appearing)
     }
 
-    fn albums_page(&mut self, window: &mut Window, wanted: &mut Vec<(crate::pictures::Which, bool)>, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn albums_page(&mut self, window: &mut Window, wanted: &mut Vec<Want>, cx: &mut Context<Self>) -> Stateful<Div> {
         let width = f32::from(window.viewport_size().width);
         let side = (width - 32. - 14.) / 2.;
         let covers: Vec<_> = self.library.albums.iter().enumerate().filter_map(|(album, name)| Some((album, name.clone(), self.library.items.iter().find(|item| item.album == album)?.clone()))).collect();
         let cards: Vec<_> = covers
             .into_iter()
             .map(|(album, name, cover)| {
-                wanted.push(Pictures::want(&cover, Kind::Square(640)));
-                let picture = self.pictures.get((cover.id, Kind::Square(640)));
+                wanted.push(Pictures::want(&cover, Kind::Small(640)));
+                let picture = self.pictures.get((cover.id, Kind::Small(640)));
                 div()
                     .id(("album", album))
                     .w(px(side))
                     .child(div().size(px(side)).rounded(px(26.)).rounded_smoothing(1.).bg(rgb(SHADE)).children(picture.map(|(image, _)| {
                         canvas(|_, _, _| {}, move |place, _, window, _| {
                             let place = Rect::new(place.origin.x.into(), place.origin.y.into(), place.size.width.into(), place.size.height.into());
-                            paint(window, &image, place, 26.);
+                            paint(window, &image, place, 26., 1.);
                         })
                         .size_full()
                     })))
                     .child(div().px(px(4.)).pt(px(8.)).truncate().font_weight(FontWeight::SEMIBOLD).child(name))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.show(Tab::Albums, Some(album));
+                        this.album = Some(Grid::new(Some(album), &this.library));
+                        this.go(Place::Album);
                         cx.notify();
                     }))
             })
             .collect();
-        div().id("albums").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(div().px(px(16.)).pt(px(112.)).pb(px(120.)).flex().flex_wrap().gap(px(14.)).gap_y(px(18.)).children(cards)).on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+        div().id("albums").size_full().overflow_y_scroll().track_scroll(&self.albums_scroll).child(div().px(px(16.)).pt(px(112.)).pb(px(120.)).flex().flex_wrap().gap(px(14.)).gap_y(px(18.)).children(cards)).on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
     }
 
     /// The open photo, those beside it, and the dark behind them.
-    fn open_photo(&mut self, window: &mut Window, wanted: &mut Vec<(crate::pictures::Which, bool)>, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    fn open_photo(&mut self, window: &mut Window, wanted: &mut Vec<Want>, cx: &mut Context<Self>) -> Option<(Stateful<Div>, bool)> {
         let viewer = self.viewer.clone()?;
         let (room, scale) = (window.viewport_size(), window.scale_factor());
         let whole = Kind::Whole((f32::from(room.width) * scale) as u16, (f32::from(room.height) * scale) as u16);
         let step = f32::from(room.width) + GAP;
-        let mut drawn = Vec::new();
+        let (mut drawn, mut appearing) = (Vec::new(), false);
         for by in [0_isize, 1, -1] {
             let Some(at) = viewer.index.checked_add_signed(by) else { continue };
             let Some(item) = self.item(at).cloned() else { continue };
@@ -384,21 +445,27 @@ impl Waylary {
             if by != 0 && !is_aside {
                 continue;
             }
-            // Until all of it is there, what the library has.
-            let cell = Self::square(self.layout.places[at].w, scale);
-            let Some((image, _)) = self.pictures.get((item.id, whole)).or_else(|| self.pictures.get((item.id, cell))) else { continue };
             let rect = if by == 0 { viewer.rect() } else { viewer.fitted((item.width, item.height)) };
-            drawn.push((image, rect.moved(viewer.aside.at + step * by as f32, 0.)));
+            let rect = rect.moved(viewer.aside.at + step * by as f32, 0.);
+            // The sharp one comes in over the library's, which has the very same frame.
+            let sharp = self.pictures.get((item.id, whole)).map(|(image, since)| (image, (since.elapsed().as_secs_f32() / 0.2).min(1.)));
+            let there = sharp.as_ref().map_or(0., |(_, there)| *there);
+            appearing |= sharp.is_some() && there < 1.;
+            drawn.extend(sharp.map(|(image, there)| (image, rect, there)));
+            if there < 1. {
+                let small = [320, 640].into_iter().rev().find_map(|side| self.pictures.get((item.id, Kind::Small(side))));
+                drawn.extend(small.map(|(image, _)| (image, rect, 1.)));
+            }
         }
         let dark = viewer.dark.at.clamp(0., 1.);
-        Some(
+        let open =
             div()
                 .id("open")
                 .absolute()
                 .inset_0()
                 .when(!viewer.is_closing, |open| open.occlude())
                 .bg(rgba((dark * 255.) as u32))
-                .child(canvas(|_, _, _| {}, move |_, _, window, _| drawn.iter().rev().for_each(|(image, rect)| paint(window, image, *rect, (1. - dark) * 10.))).size_full())
+                .child(canvas(|_, _, _| {}, move |_, _, window, _| drawn.iter().rev().for_each(|(image, rect, there)| paint(window, image, *rect, (1. - dark) * 10., *there))).size_full())
                 .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| this.dragged(event, window, cx)))
                 .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
                     let Some(viewer) = &mut this.viewer else { return };
@@ -419,8 +486,8 @@ impl Waylary {
                         viewer.zoom((at.x.into(), at.y.into()));
                     }
                     cx.notify();
-                })),
-        )
+                }));
+        Some((open, appearing))
     }
 
     fn dragged(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -463,10 +530,10 @@ impl Waylary {
             let stretch = (self.drop.speed.abs() * 3.2).min(26.);
             let drop = Rect::new(bar.x + 4. + self.drop.at * TAB - stretch / 2., bar.y + 4. + stretch * 0.1, TAB + stretch, BAR - 8. - stretch * 0.2);
             all = all.child(div().absolute().left(px(drop.x)).top(px(drop.y)).w(px(drop.w)).h(px(drop.h)).rounded(px(drop.h / 2.)).bg(rgba(0xffffff30)));
-            for (at, (tab, data, name)) in [(Tab::Library, icons::LIBRARY, "Library"), (Tab::Albums, icons::ALBUMS, "Albums")].into_iter().enumerate() {
+            for (at, (place, data, name)) in [(Place::Library, icons::LIBRARY, "Library"), (Place::Albums, icons::ALBUMS, "Albums")].into_iter().enumerate() {
                 all = all.child(
                     div().id(name).absolute().left(px(bar.x + 4. + TAB * at as f32)).top(px(bar.y + 4.)).w(px(TAB)).h(px(BAR - 8.)).flex().flex_col().items_center().justify_center().gap(px(1.)).text_size(px(11.)).line_height(px(14.)).font_weight(FontWeight::SEMIBOLD).child(icon(data, 23.)).child(name).occlude().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.show(tab, None);
+                        this.go(place);
                         cx.notify();
                     })),
                 );
@@ -525,30 +592,50 @@ impl Render for Waylary {
             return base.child(self.not_allowed(cx));
         }
         let mut wanted = Vec::new();
-        let is_grid = self.tab == Tab::Library || self.album.is_some();
-        let page = if is_grid {
-            let (page, appearing) = self.library_page(window, &mut wanted, cx);
+        let mut pages = Vec::new();
+        let turn = self.turn;
+        let (width, scale) = (f32::from(window.viewport_size().width), window.scale_factor());
+        // On whole pixels: text between two would shimmer.
+        let whole = |length: f32| px((length * scale).round() / scale);
+        for place in std::iter::once(self.place).chain(turn.map(|(from, _)| from)) {
+            let (page, heading) = match place {
+                Place::Albums => (self.albums_page(window, &mut wanted, cx), "Albums".to_string()),
+                Place::Library | Place::Album => {
+                    let is_album = place == Place::Album;
+                    let Some(mut grid) = (if is_album { self.album.take() } else { Some(std::mem::take(&mut self.home)) }) else { continue };
+                    let (page, appearing) = self.grid_page(&mut grid, window, &mut wanted, cx);
+                    moves |= appearing;
+                    let is_empty = self.is_loaded && grid.photos.is_empty();
+                    let heading = grid.album.and_then(|album| self.library.albums.get(album)).cloned().unwrap_or_else(|| "Library".into());
+                    if is_album { self.album = Some(grid) } else { self.home = grid }
+                    (page.when(is_empty, |page| page.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(rgba(0xebebf5b3)).child("No photos yet"))), heading)
+                }
+            };
+            // The page further on lies over the other, which moves off a little and dims.
+            let (left, dim, is_upper) = match turn {
+                None => (0., 0., true),
+                Some((from, come)) => {
+                    let other = if place == from { self.place } else { from };
+                    let there = if place == from { 1. - come.at } else { come.at };
+                    if place > other { (width * (1. - there), 0., true) } else { (-0.3 * width * (1. - there), 0.5 * (1. - there), false) }
+                }
+            };
+            let page = div().absolute().top_0().left(whole(left)).size_full().overflow_hidden().bg(rgb(0)).child(page).child(shade()).child(title(heading).absolute().left(px(18.)).top(px(50.)).right(px(18.)).truncate()).when(dim > 0., |page| page.child(div().absolute().inset_0().bg(rgba((dim * 255.) as u32))));
+            if is_upper { pages.push(page) } else { pages.insert(0, page) }
+        }
+        let open = self.open_photo(window, &mut wanted, cx).map(|(open, appearing)| {
             moves |= appearing;
-            page
-        } else {
-            self.albums_page(window, &mut wanted, cx)
-        };
-        let open = self.open_photo(window, &mut wanted, cx);
+            open
+        });
         let (glass, pieces) = self.glass(window, cx);
         self.pictures.end(wanted, window, cx);
         if moves {
             window.request_animation_frame();
         }
-        let heading = match self.album {
-            Some(album) => self.library.albums[album].clone(),
-            None => if self.tab == Tab::Library { "Library".into() } else { "Albums".into() },
-        };
-        let is_empty = self.is_loaded && self.grid.is_empty();
         let this = cx.entity().downgrade();
-        base.child(page)
-            .child(shade())
-            .child(title(heading).absolute().left(px(18.)).top(px(50.)).right(px(18.)).truncate())
-            .when(is_empty, |all| all.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(rgba(0xebebf5b3)).child("No photos yet")))
+        base.children(pages)
+            // Nothing is pressed while pages move.
+            .when(turn.is_some(), |all| all.child(div().id("moving").absolute().inset_0().occlude()))
             .children(open)
             .child(glass)
             .child(

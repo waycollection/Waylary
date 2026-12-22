@@ -8,9 +8,9 @@ pub struct Spring {
     pub speed: f32,
     pub to: f32,
     /// How quickly it gets there: about there after 5 / stiffness seconds.
-    stiffness: f32,
+    pub stiffness: f32,
     /// 1 stops right there; less swings past it a little.
-    damping: f32,
+    pub damping: f32,
 }
 
 impl Spring {
@@ -142,7 +142,7 @@ const MOST_ZOOM: f32 = 6.;
 impl Viewer {
     /// Opens a photo from its place in the library.
     pub fn open(index: usize, count: usize, from: Rect, room: Rect, shape: (f32, f32)) -> Self {
-        let side = |at| Spring::new(at, 17., 0.86);
+        let side = |at| Spring::new(at, 15., 1.);
         let mut viewer = Self {
             index,
             count,
@@ -191,6 +191,11 @@ impl Viewer {
 
     pub fn is_zoomed(&self) -> bool {
         self.target().w > self.fitted(self.shape).w * 1.02
+    }
+
+    /// The library changed around it: it's another one of so many now.
+    pub fn is_at(&mut self, index: usize, count: usize) {
+        (self.index, self.count) = (index, count);
     }
 
     /// Closes it into its place in the library.
@@ -343,11 +348,12 @@ impl Viewer {
             self.aside.at += by * step;
             self.aside.to = 0.;
         }
-        let mut is_still = self.aside.settle(0.3);
+        let mut is_still = self.aside.settle(0.06);
         is_still &= self.dark.settle(0.004);
         is_still &= self.buttons.settle(0.004);
         for side in &mut self.sides {
-            is_still &= side.settle(0.3);
+            // Finer than a pixel, or the last bit would show as a jump.
+            is_still &= side.settle(0.06);
         }
         !is_still
     }
