@@ -12,7 +12,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 log = "0.4"
 
-# Waykit for Android isn't in waykit yet.
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.15"
 futures = "0.3"
@@ -20,15 +19,15 @@ futures = "0.3"
 alhazen-core = { version = "0.9.2", default-features = false, features = ["native", "mediacodec", "native-aac", "native-mp3", "audio-output"] }
 image = { version = "0.25", default-features = false }
 smallvec = "1"
-waykit = { path = "../waykit-phone/waykit-copy", default-features = false }
-gpui = { path = "../waykit-phone/waykit-copy/engine/crates/gpui", package = "gpui-ce" }
-waykit-android = { path = "../waykit-phone/android" }
+waykit = { path = "../waykit", default-features = false }
+gpui = { path = "../waykit/engine/crates/gpui", package = "gpui-ce" }
+waykit-android = { path = "../waykit/android" }
 
 [workspace]
 
 # Keeps framebuffers from frame to frame, which phones are slow to make.
 [patch.crates-io]
-wgpu-hal = { path = "../waykit-phone/waykit-copy/engine/vendor/wgpu-hal" }
+wgpu-hal = { path = "../waykit/engine/vendor/wgpu-hal" }
 
 [profile.release]
 opt-level = 3
