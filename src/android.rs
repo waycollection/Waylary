@@ -1,7 +1,11 @@
 //! What Waylary asks Android for, and what Android gives it.
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use std::sync::{LazyLock, Mutex};
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{Arc, LazyLock, Mutex},
+};
 use waykit_android::{
     AndroidApp, java,
     jni::{
@@ -24,14 +28,20 @@ pub struct Item {
     pub album: usize,
     /// "14:02".
     pub time: String,
+    /// By how much a video's pictures have to be turned to the right.
+    pub turned: u16,
+    /// What it can be found by, in lower case.
+    pub says: String,
 }
 
 /// Everything there is, newest first.
 #[derive(Clone, Debug, Default)]
 pub struct Library {
-    pub items: Vec<Item>,
+    pub items: Vec<Arc<Item>>,
     pub days: Vec<String>,
     pub albums: Vec<String>,
+    /// Android's favorites.
+    pub favorites: HashSet<i64>,
 }
 
 pub enum Given {
@@ -75,22 +85,26 @@ fn numbers(env: &mut JNIEnv, from: &JIntArray) -> Result<Vec<jint>> {
 
 #[unsafe(no_mangle)]
 
-extern "system" fn Java_io_github_waycollection_waylary_Main_library(mut env: JNIEnv, _: JClass, ids: JLongArray, about: JIntArray, day: JIntArray, album: JIntArray, times: JObjectArray, days: JObjectArray, albums: JObjectArray) {
+extern "system" fn Java_io_github_waycollection_waylary_Main_library(mut env: JNIEnv, _: JClass, ids: JLongArray, about: JIntArray, day: JIntArray, album: JIntArray, times: JObjectArray, says: JObjectArray, days: JObjectArray, albums: JObjectArray) {
     let mut read = || -> Result<Library> {
         let mut all = vec![0; env.get_array_length(&ids)? as usize];
         env.get_long_array_region(&ids, 0, &mut all)?;
         let (about, day, album) = (numbers(&mut env, &about)?, numbers(&mut env, &day)?, numbers(&mut env, &album)?);
-        let times = texts(&mut env, &times)?;
-        let items = all.into_iter().zip(times).enumerate().map(|(at, (id, time))| Item {
+        let (times, says) = (texts(&mut env, &times)?, texts(&mut env, &says)?);
+        let (days, albums) = (texts(&mut env, &days)?, texts(&mut env, &albums)?);
+        let favorites = all.iter().enumerate().filter(|(at, _)| about[at * 5 + 4] != 0).map(|(_, id)| *id).collect();
+        let items = all.into_iter().zip(times.into_iter().zip(says)).enumerate().map(|(at, (id, (time, says)))| Arc::new(Item {
             id,
-            width: about[at * 3] as f32,
-            height: about[at * 3 + 1] as f32,
-            plays: Some(about[at * 3 + 2] as u32).filter(|plays| *plays > 0),
+            width: about[at * 5] as f32,
+            height: about[at * 5 + 1] as f32,
+            plays: Some(about[at * 5 + 2] as u32).filter(|plays| *plays > 0),
             day: day[at] as usize,
             album: album[at] as usize,
             time,
-        });
-        Ok(Library { items: items.collect(), days: texts(&mut env, &days)?, albums: texts(&mut env, &albums)? })
+            turned: about[at * 5 + 3].rem_euclid(360) as u16,
+            says: format!("{says} {} {} {}", days[day[at] as usize], albums[album[at] as usize], if about[at * 5 + 2] > 0 { "video videos" } else { "photo photos" }).to_lowercase(),
+        }));
+        Ok(Library { items: items.collect(), days, albums, favorites })
     };
     match read() {
         Ok(library) => give(Given::Library(library)),
@@ -133,8 +147,31 @@ impl Phone {
         java::call(&self.0, name, |env, activity| env.call_method(activity, name, "()V", &[]).map(drop));
     }
 
-    fn tell_about(&self, name: &str, item: &Item) {
-        java::call(&self.0, name, |env, activity| env.call_method(activity, name, "(JZ)V", &[JValue::Long(item.id), JValue::Bool(item.plays.is_some().into())]).map(drop));
+    /// Videos are given as negative numbers.
+    fn tell_about(&self, name: &str, items: &[Arc<Item>]) {
+        let ids: Vec<_> = items.iter().map(|item| if item.plays.is_some() { -item.id } else { item.id }).collect();
+        java::call(&self.0, name, |env, activity| {
+            let array = env.new_long_array(ids.len() as i32)?;
+            env.set_long_array_region(&array, 0, &ids)?;
+            env.call_method(activity, name, "([J)V", &[JValue::Object(&array)]).map(drop)
+        });
+    }
+
+    /// Where a video is.
+    pub fn file(&self, item: &Item) -> Option<PathBuf> {
+        java::call(&self.0, "file", |env, activity| {
+            let file = env.call_method(activity, "file", "(J)Ljava/lang/String;", &[JValue::Long(item.id)])?.l()?;
+            if file.is_null() {
+                return Ok(None);
+            }
+            let file: String = env.get_string(&JString::from(file))?.into();
+            Ok(Some(file.into()))
+        })?
+    }
+
+    /// Where Waylary keeps its own.
+    pub fn folder(&self) -> Option<PathBuf> {
+        self.0.internal_data_path()
     }
 
     pub fn ask(&self) {
@@ -145,12 +182,13 @@ impl Phone {
         self.tell("leave");
     }
 
-    pub fn share(&self, item: &Item) {
-        self.tell_about("share", item);
+    pub fn share(&self, items: &[Arc<Item>]) {
+        self.tell_about("share", items);
     }
 
-    pub fn trash(&self, item: &Item) {
-        self.tell_about("trash", item);
+    /// Android asks first.
+    pub fn trash(&self, items: &[Arc<Item>]) {
+        self.tell_about("trash", items);
     }
 
     /// Opens a picture. That takes a while.

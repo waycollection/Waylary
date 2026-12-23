@@ -5,7 +5,7 @@ use crate::motion::Rect;
 pub const COLUMNS: usize = 3;
 const BETWEEN: f32 = 2.;
 /// Above the first day, under the title, and above the others.
-const FIRST: f32 = 104.;
+pub const FIRST: f32 = 104.;
 const HEADING: f32 = 52.;
 /// Under the last one: the glass bar floats there.
 const LAST: f32 = 120.;
@@ -28,8 +28,8 @@ pub struct Layout {
 
 impl Layout {
     /// `days` has the day of each photo, in order. The first photo of a day with enough others is
-    /// four times as large.
-    pub fn new(days: &[usize], width: f32) -> Self {
+    /// four times as large. `first` is how much is free above them all.
+    pub fn new(days: &[usize], width: f32, first: f32) -> Self {
         let cell = (width - BETWEEN * (COLUMNS - 1) as f32) / COLUMNS as f32;
         let step = cell + BETWEEN;
         let mut layout = Self { places: Vec::with_capacity(days.len()), ..Self::default() };
@@ -38,7 +38,7 @@ impl Layout {
         while start < days.len() {
             let day = days[start];
             let end = start + days[start..].iter().take_while(|other| **other == day).count();
-            let below = top + if start == 0 { FIRST } else { HEADING };
+            let below = top + if start == 0 { first } else { HEADING };
             let count = end - start;
             let has_large = count >= 5;
             for at in 0..count {
@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn nothing_overlaps_or_sticks_out() {
-        let layout = Layout::new(&days(), 392.);
+        let layout = Layout::new(&days(), 392., FIRST);
         assert_eq!(layout.places.len(), days().len());
         for (at, one) in layout.places.iter().enumerate() {
             assert!(one.x >= 0. && one.x + one.w <= 392.01 && one.y + one.h < layout.height);
@@ -98,7 +98,7 @@ mod tests {
 
     #[test]
     fn everything_on_the_screen_is_found() {
-        let layout = Layout::new(&days(), 392.);
+        let layout = Layout::new(&days(), 392., FIRST);
         let mut top = 0.;
         while top < layout.height {
             let (found, _) = layout.between(top, top + 850.);
@@ -107,6 +107,6 @@ mod tests {
             assert!(found.len() < seen.len() + 14, "at {top}: {} for {}", found.len(), seen.len());
             top += 97.;
         }
-        assert!(layout.between(0., 100.).1.len() == 1 && Layout::new(&[], 392.).between(0., 800.).0.is_empty());
+        assert!(layout.between(0., 100.).1.len() == 1 && Layout::new(&[], 392., FIRST).between(0., 800.).0.is_empty());
     }
 }

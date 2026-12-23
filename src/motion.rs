@@ -136,6 +136,8 @@ pub struct Viewer {
 
 /// Between two photos.
 pub const GAP: f32 = 18.;
+/// From which speed letting go is a flick, in points a second.
+const FLICK: f32 = 90.;
 /// How far a photo can be pinched larger than it fits.
 const MOST_ZOOM: f32 = 6.;
 
@@ -251,10 +253,12 @@ impl Viewer {
         match self.pull.take() {
             Some(Pull::Aside) => {
                 let step = self.room.w + GAP;
-                let will_be = self.aside.at + speed.0 * 0.18;
-                let by = if will_be < -step * 0.45 && self.index + 1 < self.count {
+                // A flick is enough, however short: it's the way it goes that says what's meant. And
+                // one the other way means to stay.
+                let way = if speed.0.abs() > FLICK { speed.0 } else { self.aside.at.signum() * (self.aside.at.abs() - step * 0.45).max(0.) };
+                let by = if way < 0. && self.aside.at < 0. && self.index + 1 < self.count {
                     1
-                } else if will_be > step * 0.45 && self.index > 0 {
+                } else if way > 0. && self.aside.at > 0. && self.index > 0 {
                     -1
                 } else {
                     0
@@ -438,7 +442,7 @@ mod tests {
 
     #[test]
     fn swiped_it_goes_one_on_and_not_past_the_ends() {
-        for (start, way, speed, end) in [(2, -300., 0., 3), (2, 300., 0., 1), (2, -40., -1500., 3), (2, -40., 0., 2), (0, 300., 2000., 0), (4, -300., -2000., 4)] {
+        for (start, way, speed, end) in [(2, -300., 0., 3), (2, 300., 0., 1), (2, -40., -1500., 3), (2, -40., 0., 2), (2, -14., -160., 3), (2, 14., 160., 1), (2, -250., 400., 2), (0, 300., 2000., 0), (4, -300., -2000., 4)] {
             let mut viewer = opened(start);
             (0..10).for_each(|_| viewer.drag(way / 10., 0.));
             assert!(!viewer.let_go((speed, 0.)));

@@ -41,9 +41,10 @@ import java.util.Map;
 public final class Main extends WaykitActivity {
     static { System.loadLibrary("waylary"); }
 
-    /** Everything there is, newest first. `about` has four numbers for each: width, height, how long
-     *  it plays in milliseconds (0 for photos), and which of `days` and `albums` it's in, together. */
-    static native void library(long[] ids, int[] about, int[] day, int[] album, String[] times, String[] days, String[] albums);
+    /** Everything there is, newest first. `about` has five numbers for each: width, height, how long
+     *  it plays in milliseconds (0 for photos), by how many degrees it has to be turned, and whether
+     *  it's a favorite. `says` is what it can be found by. */
+    static native void library(long[] ids, int[] about, int[] day, int[] album, String[] times, String[] says, String[] days, String[] albums);
     /** Whether it may look at photos at all. */
     static native void allowed(boolean yes);
     static native void back();
@@ -73,23 +74,25 @@ public final class Main extends WaykitActivity {
         allowed(true);
         int count = 3000;
         long[] ids = new long[count];
-        int[] about = new int[count * 3], day = new int[count], album = new int[count];
-        String[] times = new String[count];
+        int[] about = new int[count * 5], day = new int[count], album = new int[count];
+        String[] times = new String[count], says = new String[count];
         List<String> days = new ArrayList<>();
         for (int n = 0, left = 0; n < count; n++) {
             if (left-- == 0) {
                 left = 1 + (days.size() * 37 + 11) % 60;
                 days.add(days.isEmpty() ? "Today" : LocalDate.now().minusDays(days.size()).format(DateTimeFormatter.ofPattern("EEEE, d MMMM")));
             }
-            ids[n] = n + 1;
-            about[n * 3] = n % 3 == 0 ? 3000 : 4000;
-            about[n * 3 + 1] = n % 3 == 0 ? 4000 : 3000;
-            about[n * 3 + 2] = n % 11 == 5 ? 7000 + n * 13 : 0;
+            // Far from the real ones' numbers, which favorites are kept by.
+            ids[n] = 9_000_000_001L + n;
+            about[n * 5] = n % 3 == 0 ? 3000 : 4000;
+            about[n * 5 + 1] = n % 3 == 0 ? 4000 : 3000;
+            about[n * 5 + 2] = n % 11 == 5 ? 7000 + n * 13 : 0;
+            says[n] = "drawn_" + n + ".jpg";
             day[n] = days.size() - 1;
             album[n] = n % 4;
             times[n] = String.format("%02d:%02d", 23 - n % 24, n * 7 % 60);
         }
-        library(ids, about, day, album, times, days.toArray(new String[0]), new String[] { "Camera", "Screenshots", "Downloads", "From Waydrop" });
+        library(ids, about, day, album, times, says, days.toArray(new String[0]), new String[] { "Camera", "Screenshots", "Downloads", "From Waydrop" });
     }
 
     private static Bitmap drawn(long id, int width, int height) {
@@ -156,23 +159,51 @@ public final class Main extends WaykitActivity {
 
     private static Uri address(long id, boolean isVideo) { return ContentUris.withAppendedId(isVideo ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI : MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id); }
 
-    void share(long id, boolean isVideo) {
+    /** Videos come as negative numbers, here and in `trash`. */
+    private static ArrayList<Uri> addresses(long[] ids) {
+        ArrayList<Uri> all = new ArrayList<>(ids.length);
+        for (long id : ids) all.add(address(Math.abs(id), id < 0));
+        return all;
+    }
+
+    void share(long[] ids) {
         runOnUiThread(() -> {
-            Uri uri = address(id, isVideo);
-            Intent send = new Intent(Intent.ACTION_SEND).setType(getContentResolver().getType(uri)).putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            ArrayList<Uri> all = addresses(ids);
+            boolean photos = false, videos = false;
+            for (long id : ids) if (id < 0) videos = true; else photos = true;
+            String type = all.size() == 1 ? getContentResolver().getType(all.get(0)) : photos && videos ? "*/*" : videos ? "video/*" : "image/*";
+            Intent send = new Intent(all.size() == 1 ? Intent.ACTION_SEND : Intent.ACTION_SEND_MULTIPLE).setType(type).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            if (all.size() == 1) send.putExtra(Intent.EXTRA_STREAM, all.get(0));
+            else send.putParcelableArrayListExtra(Intent.EXTRA_STREAM, all);
+            // Whoever gets them may read them by this, and needs it for more than one.
+            var clip = android.content.ClipData.newRawUri(null, all.get(0));
+            for (int n = 1; n < all.size(); n++) clip.addItem(new android.content.ClipData.Item(all.get(n)));
+            send.setClipData(clip);
             startActivity(Intent.createChooser(send, null));
         });
     }
 
-    /** Into Android's own trash, where it stays for 30 days. Android asks first. */
-    void trash(long id, boolean isVideo) {
+    /** Into Android's own trash, where they stay for 30 days. Android asks first. */
+    void trash(long[] ids) {
         runOnUiThread(() -> {
             try {
-                startIntentSenderForResult(MediaStore.createTrashRequest(getContentResolver(), List.of(address(id, isVideo)), true).getIntentSender(), 2, null, 0, 0, 0);
+                startIntentSenderForResult(MediaStore.createTrashRequest(getContentResolver(), addresses(ids), true).getIntentSender(), 2, null, 0, 0, 0);
             } catch (IntentSender.SendIntentException error) {
                 android.util.Log.w("waylary", "can't ask to delete", error);
             }
         });
+    }
+
+    /** Where a video is, or null. */
+    String file(long id) {
+        // Drawn ones all play the same: adb push some.mp4 /sdcard/Android/data/io.github.waycollection.waylary/files/test.mp4
+        if (DRAWN) return new java.io.File(getExternalFilesDir(null), "test.mp4").getPath();
+        try (Cursor c = getContentResolver().query(address(id, true), new String[] { MediaColumns.DATA }, null, null, null)) {
+            return c != null && c.moveToFirst() ? c.getString(0) : null;
+        } catch (RuntimeException error) {
+            android.util.Log.w("waylary", "can't find the video", error);
+            return null;
+        }
     }
 
     /** Whether animations are turned off in Android's settings. */
@@ -195,9 +226,9 @@ public final class Main extends WaykitActivity {
     private void load() {
         allowed(true);
         String[] columns = { MediaColumns._ID, FileColumns.MEDIA_TYPE, MediaColumns.WIDTH, MediaColumns.HEIGHT, MediaColumns.ORIENTATION, MediaColumns.DURATION,
-            MediaColumns.DATE_TAKEN, MediaColumns.DATE_ADDED, MediaColumns.BUCKET_DISPLAY_NAME };
+            MediaColumns.DATE_TAKEN, MediaColumns.DATE_ADDED, MediaColumns.BUCKET_DISPLAY_NAME, MediaColumns.DISPLAY_NAME, MediaColumns.IS_FAVORITE };
         String wanted = FileColumns.MEDIA_TYPE + " IN (" + FileColumns.MEDIA_TYPE_IMAGE + "," + FileColumns.MEDIA_TYPE_VIDEO + ")";
-        record One(long id, int width, int height, int plays, long taken, int album) {}
+        record One(long id, int width, int height, int plays, long taken, int album, int turned, String name, boolean isFavorite) {}
         List<One> all = new ArrayList<>();
         Map<String, Integer> albums = new LinkedHashMap<>();
         try (Cursor c = getContentResolver().query(ALL, columns, wanted, null, null)) {
@@ -208,7 +239,7 @@ public final class Main extends WaykitActivity {
                 long taken = c.isNull(6) || c.getLong(6) <= 0 ? c.getLong(7) * 1000 : c.getLong(6);
                 String album = c.isNull(8) ? "Other" : c.getString(8);
                 Integer at = albums.putIfAbsent(album, albums.size());
-                all.add(new One(c.getLong(0), turned ? height : width, turned ? width : height, isVideo ? Math.max(1, c.getInt(5)) : 0, taken, at == null ? albums.size() - 1 : at));
+                all.add(new One(c.getLong(0), turned ? height : width, turned ? width : height, isVideo ? Math.max(1, c.getInt(5)) : 0, taken, at == null ? albums.size() - 1 : at, isVideo ? c.getInt(4) : 0, c.isNull(9) ? "" : c.getString(9), c.getInt(10) != 0));
             }
         } catch (RuntimeException error) {
             android.util.Log.w("waylary", "can't read the library", error);
@@ -217,12 +248,13 @@ public final class Main extends WaykitActivity {
         all.sort((a, b) -> a.taken != b.taken ? Long.compare(b.taken, a.taken) : Long.compare(b.id, a.id));
 
         ZoneId zone = ZoneId.systemDefault();
-        LocalDate today = LocalDate.now(zone), before = null;
-        DateTimeFormatter near = DateTimeFormatter.ofPattern("EEEE, d MMMM"), far = DateTimeFormatter.ofPattern("d MMMM yyyy"), clock = DateTimeFormatter.ofPattern("HH:mm");
+        LocalDate today = LocalDate.now(zone), before = null, said = null;
+        String whole = "";
+        DateTimeFormatter full = DateTimeFormatter.ofPattern("EEEE d MMMM yyyy"), near = DateTimeFormatter.ofPattern("EEEE, d MMMM"), far = DateTimeFormatter.ofPattern("d MMMM yyyy"), clock = DateTimeFormatter.ofPattern("HH:mm");
         int count = all.size();
         long[] ids = new long[count];
-        int[] about = new int[count * 3], day = new int[count], album = new int[count];
-        String[] times = new String[count];
+        int[] about = new int[count * 5], day = new int[count], album = new int[count];
+        String[] times = new String[count], says = new String[count];
         List<String> days = new ArrayList<>();
         for (int n = 0; n < count; n++) {
             One one = all.get(n);
@@ -233,22 +265,27 @@ public final class Main extends WaykitActivity {
                 before = date;
             }
             ids[n] = one.id;
-            about[n * 3] = one.width;
-            about[n * 3 + 1] = one.height;
-            about[n * 3 + 2] = one.plays;
+            about[n * 5] = one.width;
+            about[n * 5 + 1] = one.height;
+            about[n * 5 + 2] = one.plays;
+            about[n * 5 + 3] = one.turned;
+            about[n * 5 + 4] = one.isFavorite ? 1 : 0;
+            if (!date.equals(said)) { said = date; whole = date.format(full); }
+            says[n] = one.name + " " + whole;
             day[n] = days.size() - 1;
             album[n] = one.album;
             times[n] = when.format(clock);
         }
-        library(ids, about, day, album, times, days.toArray(new String[0]), albums.keySet().toArray(new String[0]));
+        library(ids, about, day, album, times, says, days.toArray(new String[0]), albums.keySet().toArray(new String[0]));
     }
 
     /** A picture as its width, its height, and its pixels (red, green, blue, alpha), in memory Rust
      *  can read. No larger than `most` by `high`; small ones come from Android's own small copies,
      *  which is far quicker. Null if it can't be opened. Called from several threads. */
     ByteBuffer picture(long id, boolean isVideo, boolean isSmall, int most, int high) {
-        // Only with what drawing leaves over.
-        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+        // Behind drawing, but not in Android's group for the background: that hardly gets to run
+        // while something is drawn, and a fast fling would show empty places.
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT + 4 * android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
         try {
             Uri uri = address(id, isVideo);
             ContentResolver files = getContentResolver();

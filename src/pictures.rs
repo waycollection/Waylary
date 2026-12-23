@@ -31,15 +31,21 @@ struct Queue {
 struct Shown {
     /// None if it can't be opened.
     image: Option<Arc<RenderImage>>,
-    since: Instant,
+    /// Since when it's on the graphics chip. None if it isn't yet: it goes there when it's drawn
+    /// for the first time.
+    since: Option<Instant>,
     used: u64,
 }
 
 pub struct Pictures {
     queue: Arc<(Mutex<Queue>, Condvar)>,
     shown: HashMap<Which, Shown>,
-    /// Opened, but not on the graphics chip yet.
-    ready: Vec<(Which, Option<Pixels>)>,
+    /// How much can still go to the graphics chip in this frame.
+    left: usize,
+    /// Whether something had to wait for the next one.
+    waits: bool,
+    /// Whether whole pictures wait, since something large moves.
+    holds: bool,
     frame: u64,
 }
 
@@ -47,7 +53,7 @@ pub struct Pictures {
 const THREADS: usize = 4;
 /// How many bytes go to the graphics chip in one frame, unless one alone has more: that takes time
 /// from the frame.
-const EACH_FRAME: usize = 850_000;
+const EACH_FRAME: usize = 1_150_000;
 /// How many are kept for scrolling back.
 const KEPT: usize = 260;
 
@@ -60,46 +66,49 @@ impl Pictures {
             let (phone, queue, gives) = (phone.clone(), queue.clone(), gives.clone());
             std::thread::Builder::new().name("pictures".into()).spawn(move || open_all(&phone, &queue, &gives)).expect("threads can be started");
         }
-        (Self { queue, shown: HashMap::new(), ready: Vec::new(), frame: 0 }, opened)
+        (Self { queue, shown: HashMap::new(), left: 0, waits: false, holds: false, frame: 0 }, opened)
     }
 
     pub fn opened(&mut self, which: Which, pixels: Option<Pixels>) {
-        self.ready.push((which, pixels));
+        let image = pixels.and_then(|pixels| RgbaImage::from_raw(pixels.width, pixels.height, pixels.bgra)).map(|pixels| Arc::new(RenderImage::new(vec![Frame::new(pixels)])));
+        self.shown.insert(which, Shown { image, since: None, used: self.frame });
     }
 
     /// A picture, if it's there, and since when.
     pub fn get(&mut self, which: Which) -> Option<(Arc<RenderImage>, Instant)> {
         let shown = self.shown.get_mut(&which)?;
         shown.used = self.frame;
-        Some((shown.image.clone()?, shown.since))
+        let image = shown.image.clone()?;
+        if let Some(since) = shown.since {
+            return Some((image, since));
+        }
+        // Counted when it's drawn, not when it's opened: after a fast fling many are open that were
+        // never seen, and going back all of them would go to the chip in one frame.
+        let size = image.size(0);
+        let bytes = size.width.0 as usize * size.height.0 as usize * 4;
+        if self.holds && matches!(which.1, Kind::Whole(..)) || self.left < EACH_FRAME && bytes > self.left {
+            self.waits = true;
+            return None;
+        }
+        self.left = self.left.saturating_sub(bytes);
+        let now = Instant::now();
+        shown.since = Some(now);
+        Some((image, now))
     }
 
     /// Begins a frame. Whole pictures wait while something large moves: until then the library's
-    /// own do. Gives whether there are more for the next frame.
-    pub fn begin(&mut self, moves: bool) -> bool {
+    /// own do.
+    pub fn begin(&mut self, moves: bool) {
         self.frame += 1;
-        let mut left = EACH_FRAME;
-        let mut waiting = Vec::new();
-        for (which, pixels) in std::mem::take(&mut self.ready) {
-            let bytes = pixels.as_ref().map_or(0, |pixels| pixels.bgra.len());
-            if moves && matches!(which.1, Kind::Whole(..)) || left < EACH_FRAME && bytes > left {
-                waiting.push((which, pixels));
-                continue;
-            }
-            left = left.saturating_sub(bytes);
-            let image = pixels.and_then(|pixels| RgbaImage::from_raw(pixels.width, pixels.height, pixels.bgra)).map(|pixels| Arc::new(RenderImage::new(vec![Frame::new(pixels)])));
-            self.shown.insert(which, Shown { image, since: Instant::now(), used: self.frame });
-        }
-        self.ready = waiting;
-        !self.ready.is_empty()
+        (self.left, self.waits, self.holds) = (EACH_FRAME, false, moves);
     }
 
     /// Ends a frame: these are wanted, the most important first, and no others. Lets go of what
-    /// wasn't used for the longest time.
-    pub fn end(&mut self, wanted: Vec<Want>, window: &mut Window, cx: &mut App) {
+    /// wasn't used for the longest time. Gives whether some wait for the next frame.
+    pub fn end(&mut self, wanted: Vec<Want>, window: &mut Window, cx: &mut App) -> bool {
         let (queue, woken) = &*self.queue;
         let mut queue = queue.lock().unwrap();
-        let has = |which: &Which| self.shown.contains_key(which) || self.ready.iter().any(|(ready, _)| ready == which);
+        let has = |which: &Which| self.shown.contains_key(which);
         let busy = &queue.busy;
         let missing: Vec<_> = wanted.into_iter().filter(|want| !has(&want.which) && !busy.contains(&want.which)).rev().collect();
         let is_any = !missing.is_empty();
@@ -118,6 +127,7 @@ impl Pictures {
                 }
             }
         }
+        self.waits
     }
 
     pub fn want(item: &Item, kind: Kind) -> Want {
@@ -126,6 +136,7 @@ impl Pictures {
 }
 
 fn open_all(phone: &Phone, (queue, woken): &(Mutex<Queue>, Condvar), gives: &UnboundedSender<(Which, Option<Pixels>)>) {
+    let (mut count, mut took) = (0, std::time::Duration::ZERO);
     loop {
         let Want { which, is_video, shape } = {
             let mut queue = queue.lock().unwrap();
@@ -137,7 +148,13 @@ fn open_all(phone: &Phone, (queue, woken): &(Mutex<Queue>, Condvar), gives: &Unb
                 queue = woken.wait(queue).unwrap();
             }
         };
+        let began = Instant::now();
         let pixels = phone.picture(which.0, is_video, shape, which.1);
+        (count, took) = (count + 1, took + began.elapsed());
+        if count == 25 {
+            log::debug!("pictures: {:.1} ms to open one", took.as_secs_f32() * 1000. / count as f32);
+            (count, took) = (0, std::time::Duration::ZERO);
+        }
         if gives.unbounded_send((which, pixels)).is_err() {
             return;
         }
